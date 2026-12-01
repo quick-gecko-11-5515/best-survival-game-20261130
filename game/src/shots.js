@@ -1,353 +1,114 @@
-// shots.js — Deterministic seeded screenshot staging (?shot=cover|night|craft|threat&seed=1)
+// EMBERWILD — Deterministic screenshot staging (?shot=cover|night|craft|threat&seed=1).
 
-import { CAMP_ORIGIN, updateWorld } from './world.js';
-import { createStructure } from './craft.js';
-import { makeCreature } from './creatures.js';
-import { addFloatingText, spawnDrop, spawnParticles } from './gather.js';
-
-export function getShotParams() {
+export function parseShotParams() {
   if (typeof window === 'undefined') return { shot: null, seed: 1 };
-  const params = new URLSearchParams(window.location.search);
-  const rawShot = params.get('shot');
-  const rawSeed = Number(params.get('seed'));
-  return {
-    shot: rawShot ? rawShot.toLowerCase() : null,
-    seed: Number.isFinite(rawSeed) && rawSeed > 0 ? Math.floor(rawSeed) : 1,
-  };
+  const q = new URLSearchParams(window.location.search);
+  const shot = q.get('shot');
+  const seed = Math.max(1, parseInt(q.get('seed') || '1', 10) || 1);
+  return { shot, seed };
 }
 
-function clearAreaResources(resources, cx, cy, radius) {
-  for (let i = resources.length - 1; i >= 0; i--) {
-    const node = resources[i];
-    if (Math.hypot(node.x - cx, node.y - cy) < radius) {
-      resources.splice(i, 1);
-    }
-  }
-}
+export function applyShotPreset(state, shot) {
+  if (!shot) return;
+  const p = state.player;
+  const w = state.world;
+  state.showTitle = false;
+  state.craftOpen = false;
+  w.day = 2;
+  w.weather = 'clear';
+  w.rainIntensity = 0;
 
-function findOrPlaceNode(resources, type, x, y, hp = 4, depleted = false) {
-  const node = {
-    type,
-    x,
-    y,
-    scale: type === 'oak' ? 1.12 : type === 'pine' ? 1.06 : 1.0,
-    hp,
-    maxHp: type === 'berry' ? 1 : 4,
-    solidRadius: type === 'berry' ? 0 : type === 'flint' ? 18 : 15,
-    hitRadius: type === 'berry' ? 24 : 34,
-    wobble: hp < 4 && !depleted ? 0.65 : 0,
-    depleted,
-    regrowTimer: depleted ? 80 : 0,
-    berriesLeft: 3,
-    tint: 0.42,
-  };
-  resources.push(node);
-  return node;
-}
+  // Clear random nodes inside the camp clearing so staging is crisp.
+  state.nodes = state.nodes.filter(n => Math.hypot(n.x - 1440, n.y - 1020) > 290);
+  state.creatures = state.creatures.filter(c => Math.hypot(c.x - 1440, c.y - 1020) > 420);
 
-function addEmberSparks(particles, x, y, count = 14) {
-  for (let i = 0; i < count; i++) {
-    const t = i / count;
-    const angle = (i * 2.399) % (Math.PI * 2);
-    const r = 6 + (i % 5) * 6;
-    particles.push({
-      x: x + Math.cos(angle) * r,
-      y: y - 10 - t * 38,
-      vx: Math.cos(angle) * 8,
-      vy: -24,
-      size: 2.2 + (i % 3) * 1.1,
-      color: i % 2 === 0 ? '#ffab3d' : '#fff08c',
-      life: 0.4 + t * 0.25,
-      maxLife: 0.65,
+  // Place deterministic camp resources: trees, stumps, rock, berry bush.
+  state.nodes.push(
+    { id: 901, kind: 'tree', x: 1495, y: 992, r: 24, hp: 22, maxHp: 60, depleted: false, regrow: 0, shake: 0.18, variant: 0, scale: 1.12 },
+    { id: 902, kind: 'tree', x: 1555, y: 915, r: 24, hp: 60, maxHp: 60, depleted: false, regrow: 0, shake: 0, variant: 1, scale: 1.05 },
+    { id: 903, kind: 'tree', x: 1425, y: 1155, r: 24, hp: 0, maxHp: 60, depleted: true, regrow: 60, shake: 0, variant: 2, scale: 1.0 },
+    { id: 904, kind: 'rock', x: 1555, y: 1135, r: 22, hp: 45, maxHp: 75, depleted: false, regrow: 0, shake: 0, variant: 1, scale: 1.05 },
+    { id: 905, kind: 'berry', x: 1385, y: 900, r: 18, hp: 30, maxHp: 30, depleted: false, regrow: 0, shake: 0, variant: 0, scale: 1.05 },
+    { id: 906, kind: 'tree', x: 1710, y: 905, r: 24, hp: 60, maxHp: 60, depleted: false, regrow: 0, shake: 0, variant: 0, scale: 1.15 }
+  );
+
+  // Build camp structures on dry ground beside the lake shore.
+  state.structures = [
+    { id: 1, kind: 'campfire', x: 1335, y: 1045, r: 20, angle: 0, hp: 90, fuel: 92 },
+    { id: 2, kind: 'shelter', x: 1280, y: 950, r: 32, angle: 0.12, hp: 140, fuel: 0 },
+    { id: 3, kind: 'fence', x: 1245, y: 1018, r: 18, angle: 1.48, hp: 85, fuel: 0 },
+    { id: 4, kind: 'fence', x: 1265, y: 1085, r: 18, angle: 0.65, hp: 85, fuel: 0 },
+    { id: 5, kind: 'fence', x: 1325, y: 1118, r: 18, angle: 0.1, hp: 85, fuel: 0 },
+    { id: 6, kind: 'fence', x: 1384, y: 1114, r: 18, angle: -0.18, hp: 85, fuel: 0 },
+  ];
+
+  p.inv = { wood: 9, stone: 5, berry: 6, meat: 2, cooked: 2, torch: 2, axe: 1 };
+  p.x = 1442; p.y = 1008; p.facing = -0.25; p.nearFire = true;
+  state.drops = [
+    { x: 1455, y: 1142, item: 'wood', qty: 2, bob: 1.2, life: 30 },
+    { x: 1528, y: 1118, item: 'stone', qty: 1, bob: 2.5, life: 30 },
+  ];
+  state.embers = [];
+  for (let i = 0; i < 16; i++) {
+    state.embers.push({
+      x: 1335 + Math.sin(i * 1.9) * 14,
+      y: 1036 - i * 3.8, vx: 0, vy: -20,
+      life: 0.4 + (i % 5) * 0.16, maxLife: 1.2,
     });
   }
-}
 
-export function applyShotPreset(state, shotName) {
-  const { world, player, resources, structures, creatures, drops, particles, floatingTexts } = state;
-
-  state.shotMode = shotName;
-  state.frozen = true;
-  state.craftMenuOpen = false;
-  state.placingType = null;
-
-  structures.length = 0;
-  creatures.length = 0;
-  drops.length = 0;
-  particles.length = 0;
-  floatingTexts.length = 0;
-
-  // Keep the central clearing tidy around camp so every element reads crisply
-  clearAreaResources(resources, CAMP_ORIGIN.x + 40, CAMP_ORIGIN.y, 330);
-
-  // Scenic edge trees, flint outcrops, and berry shrubs framing the camp clearing (kept strictly off the lake!)
-  findOrPlaceNode(resources, 'pine', CAMP_ORIGIN.x - 285, CAMP_ORIGIN.y - 165, 4, false);
-  findOrPlaceNode(resources, 'pine', CAMP_ORIGIN.x - 195, CAMP_ORIGIN.y - 220, 4, false);
-  findOrPlaceNode(resources, 'oak', CAMP_ORIGIN.x + 275, CAMP_ORIGIN.y - 205, 4, false);
-  findOrPlaceNode(resources, 'pine', CAMP_ORIGIN.x + 385, CAMP_ORIGIN.y + 155, 4, false);
-  findOrPlaceNode(resources, 'oak', CAMP_ORIGIN.x - 105, CAMP_ORIGIN.y + 215, 4, false);
-  findOrPlaceNode(resources, 'flint', CAMP_ORIGIN.x + 125, CAMP_ORIGIN.y - 185, 3, false);
-  findOrPlaceNode(resources, 'flint', CAMP_ORIGIN.x - 105, CAMP_ORIGIN.y - 195, 4, false);
-  findOrPlaceNode(resources, 'berry', CAMP_ORIGIN.x - 155, CAMP_ORIGIN.y + 48, 1, false);
-  findOrPlaceNode(resources, 'berry', CAMP_ORIGIN.x + 150, CAMP_ORIGIN.y + 178, 1, false);
-
-  // Built camp core: Campfire + Timber Shelter + Palisade Wall arc
-  const campfire = createStructure('campfire', CAMP_ORIGIN.x - 42, CAMP_ORIGIN.y + 8, 0);
-  campfire.fuel = 94;
-  campfire.lightRadius = 295;
-  structures.push(campfire);
-
-  const shelter = createStructure('shelter', CAMP_ORIGIN.x - 168, CAMP_ORIGIN.y - 84, 0);
-  structures.push(shelter);
-
-  const palisadePositions = [
-    { x: CAMP_ORIGIN.x - 22, y: CAMP_ORIGIN.y - 118, angle: 0.08 },
-    { x: CAMP_ORIGIN.x + 28, y: CAMP_ORIGIN.y - 115, angle: 0.14 },
-    { x: CAMP_ORIGIN.x + 76, y: CAMP_ORIGIN.y - 104, angle: 0.34 },
-  ];
-  for (const p of palisadePositions) {
-    structures.push(createStructure('palisade', p.x, p.y, p.angle));
+  if (shot === 'cover' || shot === 'day') {
+    w.timeOfDay = 0.44; w.ambientTemp = 21;
+    p.health = 92; p.hunger = 78; p.warmth = 96; p.selectedSlot = 5;
+    p.swingTimer = 0.14; p.swingAngle = -0.22;
+    state.creatures.push(
+      { id: 801, kind: 'wolf', x: 1715, y: 1055, vx: 0, vy: 0, r: 17, hp: 58, maxHp: 58, facing: Math.PI - 0.18, state: 'chase', timer: 2, biteCd: 0, hurtFlash: 0, hop: 1.1 },
+      { id: 802, kind: 'deer', x: 1175, y: 955, vx: 0, vy: 0, r: 18, hp: 40, maxHp: 40, facing: 0.4, state: 'wander', timer: 2, biteCd: 0, hurtFlash: 0, hop: 0.5 },
+      { id: 803, kind: 'rabbit', x: 1360, y: 865, vx: 0, vy: 0, r: 11, hp: 18, maxHp: 18, facing: 2.1, state: 'wander', timer: 2, biteCd: 0, hurtFlash: 0, hop: 2.0 }
+    );
+    state.spawnParticles(1492, 986, '#d99b52', 11);
+    state.addPopup(1495, 940, '+3 Wood', '#ffe082');
+    state.camera.x = 1445; state.camera.y = 1025;
+  } else if (shot === 'night') {
+    w.timeOfDay = 0.94; w.ambientTemp = 2;
+    p.x = 1396; p.y = 1035; p.facing = 0.12; p.selectedSlot = 4;
+    p.health = 84; p.hunger = 66; p.warmth = 88;
+    state.creatures.push(
+      { id: 811, kind: 'wolf', x: 1620, y: 978, vx: 0, vy: 0, r: 17, hp: 58, maxHp: 58, facing: 2.85, state: 'chase', timer: 2, biteCd: 0, hurtFlash: 0, hop: 0.7 },
+      { id: 812, kind: 'wolf', x: 1590, y: 1118, vx: 0, vy: 0, r: 17, hp: 58, maxHp: 58, facing: -2.65, state: 'chase', timer: 2, biteCd: 0, hurtFlash: 0, hop: 2.3 }
+    );
+    state.addPopup(1335, 995, 'Warm Campfire', '#ffab40');
+    state.camera.x = 1435; state.camera.y = 1030;
   }
 
-  addEmberSparks(particles, campfire.x, campfire.y, 14);
-
-  if (shotName === 'cover' || shotName === 'day') {
-    // 1-cover.jpg: Crisp sunlit afternoon — ranger chopping oak beside camp, campfire burning, palisade + shelter,
-    // felled stump + logs + floating "+3 Wood", grazing stag & rabbit on lakeside shore, and a prowling timber wolf!
-    world.timeOfDay = 0.27;
-    world.dayCount = 2;
-    world.elapsed = 14.4;
-    world.weather = 'clear';
-    world.rainIntensity = 0;
-
-    // Deliberate freshly-felled stump + active oak being struck right in front of ranger
-    findOrPlaceNode(resources, 'pine', CAMP_ORIGIN.x + 48, CAMP_ORIGIN.y + 104, 0, true);
-    const targetOak = findOrPlaceNode(resources, 'oak', CAMP_ORIGIN.x + 162, CAMP_ORIGIN.y + 12, 2, false);
-    targetOak.wobble = 0.72;
-
-    player.x = CAMP_ORIGIN.x + 98;
-    player.y = CAMP_ORIGIN.y + 22;
-    player.facing = -0.14;
-    player.swingAngle = -0.14;
-    player.swingTimer = 0.16;
-    player.swingDuration = 0.24;
-    player.selectedSlot = 5; // Flint Axe
-    player.health = 88;
-    player.hunger = 76;
-    player.warmth = 94;
-    player.nearCampfire = true;
-    player.statusNote = '';
-    player.statusTimer = 0;
-    player.inventory = {
-      wood: 11,
-      flint: 6,
-      berries: 5,
-      rawMeat: 1,
-      cookedMeat: 2,
-      torch: 2,
-      axe: 1,
-    };
-
-    // Gathered drops on ground + woodchip burst + floating pickup readout
-    spawnDrop(drops, 'wood', CAMP_ORIGIN.x + 74, CAMP_ORIGIN.y + 92, 2, 0.4);
-    spawnDrop(drops, 'wood', CAMP_ORIGIN.x + 128, CAMP_ORIGIN.y + 62, 1, -0.5);
-    spawnDrop(drops, 'flint', CAMP_ORIGIN.x + 96, CAMP_ORIGIN.y - 144, 1, 0.2);
-    spawnParticles(particles, targetOak.x - 14, targetOak.y - 8, '#d49a56', 11, 95, 4.2);
-    spawnParticles(particles, targetOak.x - 6, targetOak.y - 24, '#569c42', 8, 72, 3.8);
-    addFloatingText(floatingTexts, targetOak.x + 6, targetOak.y - 54, '+3 Wood', '#ffe08a');
-    addFloatingText(floatingTexts, CAMP_ORIGIN.x + 48, CAMP_ORIGIN.y + 68, 'GATHERED!', '#b7f58c');
-
-    // Distinct creatures in clear unobstructed view: Timber wolf stalking from eastern clearing, stag on shore, rabbit
-    const wolf1 = makeCreature('wolf', CAMP_ORIGIN.x + 296, CAMP_ORIGIN.y - 48, world.rng);
-    wolf1.facing = Math.PI - 0.18;
-    wolf1.aiState = 'stalk';
-    wolf1.telegraph = 0.35;
-    creatures.push(wolf1);
-
-    const wolfOffscreen = makeCreature('wolf', CAMP_ORIGIN.x + 760, CAMP_ORIGIN.y + 185, world.rng);
-    wolfOffscreen.aiState = 'stalk';
-    creatures.push(wolfOffscreen);
-
-    const stag = makeCreature('stag', CAMP_ORIGIN.x - 240, CAMP_ORIGIN.y - 16, world.rng);
-    stag.facing = 0.25;
-    stag.aiState = 'graze';
-    creatures.push(stag);
-
-    const rabbit = makeCreature('rabbit', CAMP_ORIGIN.x - 95, CAMP_ORIGIN.y + 148, world.rng);
-    rabbit.facing = -0.4;
-    creatures.push(rabbit);
-  } else if (shotName === 'night') {
-    // 2-night.jpg: Starlit deep night — blazing campfire + ranger holding lit Pitch Torch,
-    // 2 timber wolves with glowing amber/red eyes prowling right at the illuminated ring, palisade & shelter glowing warm!
-    world.timeOfDay = 0.84;
-    world.dayCount = 2;
-    world.elapsed = 26.8;
-    world.weather = 'clear';
-    world.rainIntensity = 0;
-
-    findOrPlaceNode(resources, 'oak', CAMP_ORIGIN.x + 305, CAMP_ORIGIN.y + 150, 4, false);
-    findOrPlaceNode(resources, 'pine', CAMP_ORIGIN.x + 56, CAMP_ORIGIN.y + 116, 0, true);
-
-    player.x = CAMP_ORIGIN.x + 36;
-    player.y = CAMP_ORIGIN.y + 18;
-    player.facing = -0.18;
-    player.selectedSlot = 4; // Lit Pitch Torch!
-    player.torchBurn = 84;
-    player.health = 82;
-    player.hunger = 64;
-    player.warmth = 78;
-    player.nearCampfire = true;
-    player.statusNote = 'Nightfall — Torchlight holds wolves at bay';
-    player.statusTimer = 3;
-    player.inventory = {
-      wood: 8,
-      flint: 5,
-      berries: 4,
-      rawMeat: 2,
-      cookedMeat: 2,
-      torch: 2,
-      axe: 1,
-    };
-
-    spawnDrop(drops, 'wood', CAMP_ORIGIN.x + 86, CAMP_ORIGIN.y + 96, 2, 0.3);
-    addEmberSparks(particles, player.x + 20, player.y - 10, 8);
-    addFloatingText(floatingTexts, campfire.x, campfire.y - 40, 'WARMTH +FIRE', '#ffb85c');
-
-    // Two night-pack wolves cleanly framed on the illuminated edge of the firelight ring
-    const wolfA = makeCreature('wolf', CAMP_ORIGIN.x + 205, CAMP_ORIGIN.y - 54, world.rng);
-    wolfA.facing = Math.PI - 0.3;
-    wolfA.aiState = 'lunge';
-    wolfA.telegraph = 0.72;
-    creatures.push(wolfA);
-
-    const wolfB = makeCreature('wolf', CAMP_ORIGIN.x + 215, CAMP_ORIGIN.y + 92, world.rng);
-    wolfB.facing = Math.PI + 0.42;
-    wolfB.aiState = 'stalk';
-    wolfB.telegraph = 0.45;
-    creatures.push(wolfB);
-
-    const wolfFar = makeCreature('wolf', CAMP_ORIGIN.x - 740, CAMP_ORIGIN.y - 120, world.rng);
-    wolfFar.aiState = 'stalk';
-    creatures.push(wolfFar);
-  } else if (shotName === 'craft') {
-    // 3-craft.jpg: Golden dusk — Craft & Build panel open showing recipes (Campfire, Palisade, Shelter, Torch, Axe, Roast),
-    // placement preview ghost of a new Palisade segment, abundant gathered resources & active camp, wolf prowling at edge!
-    world.timeOfDay = 0.62; // Warm amber dusk
-    world.dayCount = 3;
-    world.elapsed = 19.2;
-    world.weather = 'clear';
-    world.rainIntensity = 0;
-
-    findOrPlaceNode(resources, 'oak', CAMP_ORIGIN.x + 215, CAMP_ORIGIN.y + 115, 4, false);
-    findOrPlaceNode(resources, 'pine', CAMP_ORIGIN.x - 68, CAMP_ORIGIN.y + 124, 0, true);
-
-    player.x = CAMP_ORIGIN.x + 22;
-    player.y = CAMP_ORIGIN.y + 24;
-    player.facing = -0.7;
-    player.selectedSlot = 0; // Wood
-    player.health = 94;
-    player.hunger = 68;
-    player.warmth = 86;
-    player.nearCampfire = true;
-    player.statusNote = 'Dusk — Build Palisades & Craft Tools before nightfall';
-    player.statusTimer = 3.5;
-    player.inventory = {
-      wood: 14,
-      flint: 8,
-      berries: 6,
-      rawMeat: 2,
-      cookedMeat: 1,
-      torch: 2,
-      axe: 1,
-    };
-
-    state.craftMenuOpen = true;
-    state.placingType = 'palisade';
-    state.input.mouseX = 762;
-    state.input.mouseY = 278;
-
-    spawnDrop(drops, 'wood', CAMP_ORIGIN.x - 42, CAMP_ORIGIN.y + 104, 2, 0.2);
-    spawnDrop(drops, 'flint', CAMP_ORIGIN.x + 88, CAMP_ORIGIN.y - 135, 2, -0.4);
-    addFloatingText(floatingTexts, CAMP_ORIGIN.x + 28, CAMP_ORIGIN.y - 142, 'BUILT PALISADE!', '#ffe28a');
-
-    const wolf = makeCreature('wolf', CAMP_ORIGIN.x - 295, CAMP_ORIGIN.y - 44, world.rng);
-    wolf.facing = 0.16;
-    wolf.aiState = 'stalk';
-    wolf.telegraph = 0.35;
-    creatures.push(wolf);
-
-    const stag = makeCreature('stag', CAMP_ORIGIN.x - 180, CAMP_ORIGIN.y + 175, world.rng);
-    stag.facing = 0.3;
-    creatures.push(stag);
-  } else if (shotName === 'threat') {
-    // 4-threat.jpg: Rainstorm nightfall — Timber wolf pack lunging in open clearing,
-    // ranger injured fighting back with Flint Axe, rain streaks & puddles, camp glowing behind!
-    world.timeOfDay = 0.72; // Stormy dusk-night transition
-    world.dayCount = 3;
-    world.elapsed = 31.5;
-    world.weather = 'rain';
-    world.rainIntensity = 0.95;
-
-    findOrPlaceNode(resources, 'oak', CAMP_ORIGIN.x + 315, CAMP_ORIGIN.y + 150, 4, false);
-    findOrPlaceNode(resources, 'pine', CAMP_ORIGIN.x + 44, CAMP_ORIGIN.y + 128, 0, true);
-
-    player.x = CAMP_ORIGIN.x + 102;
-    player.y = CAMP_ORIGIN.y + 14;
-    player.facing = 0.08;
-    player.swingAngle = 0.08;
-    player.swingTimer = 0.18;
-    player.swingDuration = 0.24;
-    player.selectedSlot = 5; // Flint Axe fighting back
-    player.health = 46;
-    player.hunger = 42;
-    player.warmth = 51;
-    player.hurtFlash = 0.62;
-    player.nearCampfire = true;
-    player.statusNote = 'WOLF PACK ATTACK — Retreat to Campfire or Torch!';
-    player.statusTimer = 3.5;
-    player.inventory = {
-      wood: 7,
-      flint: 4,
-      berries: 3,
-      rawMeat: 1,
-      cookedMeat: 1,
-      torch: 1,
-      axe: 1,
-    };
-
-    spawnDrop(drops, 'wood', CAMP_ORIGIN.x + 56, CAMP_ORIGIN.y + 106, 2, 0.4);
-    spawnDrop(drops, 'rawMeat', CAMP_ORIGIN.x + 152, CAMP_ORIGIN.y + 84, 1, 0.8);
-
-    // Lunging lead wolf cleanly visible in open clearing + second wolf flanking south-east + offscreen pack warning
-    const wolfLead = makeCreature('wolf', CAMP_ORIGIN.x + 194, CAMP_ORIGIN.y - 4, world.rng);
-    wolfLead.facing = Math.PI + 0.16;
-    wolfLead.aiState = 'lunge';
-    wolfLead.telegraph = 0.92;
-    wolfLead.hp = 24;
-    wolfLead.hurtFlash = 0.65;
-    creatures.push(wolfLead);
-
-    const wolfFlank = makeCreature('wolf', CAMP_ORIGIN.x + 240, CAMP_ORIGIN.y + 102, world.rng);
-    wolfFlank.facing = Math.PI + 0.56;
-    wolfFlank.aiState = 'stalk';
-    wolfFlank.telegraph = 0.55;
-    creatures.push(wolfFlank);
-
-    const wolfEdge = makeCreature('wolf', CAMP_ORIGIN.x + 760, CAMP_ORIGIN.y - 260, world.rng);
-    wolfEdge.aiState = 'stalk';
-    creatures.push(wolfEdge);
-
-    spawnParticles(particles, player.x + 38, player.y + 2, '#f2574d', 11, 125, 4.2);
-    spawnParticles(particles, wolfLead.x - 16, wolfLead.y - 4, '#ffd77a', 8, 100, 3.6);
-    addFloatingText(floatingTexts, player.x, player.y - 40, '-16 HP', '#ff635c');
-    addFloatingText(floatingTexts, wolfLead.x, wolfLead.y - 38, '-28', '#ffe082');
+  if (shot === 'craft') {
+    w.timeOfDay = 0.72; w.ambientTemp = 13;
+    p.x = 1390; p.y = 1020; p.facing = -0.5; p.selectedSlot = 0;
+    p.health = 88; p.hunger = 74; p.warmth = 84;
+    p.inv = { wood: 11, stone: 6, berry: 5, meat: 3, cooked: 1, torch: 1, axe: 1 };
+    state.craftOpen = true;
+    state.creatures.push(
+      { id: 821, kind: 'wolf', x: 1140, y: 895, vx: 0, vy: 0, r: 17, hp: 58, maxHp: 58, facing: 0.45, state: 'chase', timer: 2, biteCd: 0, hurtFlash: 0, hop: 1.5 },
+      { id: 822, kind: 'deer', x: 1155, y: 970, vx: 0, vy: 0, r: 18, hp: 40, maxHp: 40, facing: -0.2, state: 'wander', timer: 2, biteCd: 0, hurtFlash: 0, hop: 0.2 }
+    );
+    state.addPopup(1335, 995, 'Built Campfire!', '#a5d6a7');
+    state.camera.x = 1495; state.camera.y = 1025;
+  } else if (shot === 'threat') {
+    w.timeOfDay = 0.77; w.ambientTemp = 6;
+    w.weather = 'rain'; w.rainIntensity = 0.95;
+    p.x = 1435; p.y = 1028; p.facing = 0.05; p.selectedSlot = 5;
+    p.health = 46; p.hunger = 34; p.warmth = 42;
+    p.hurtFlash = 0.36; p.swingTimer = 0.16; p.swingAngle = 0.08;
+    state.creatures.push(
+      { id: 831, kind: 'wolf', x: 1525, y: 1022, vx: 0, vy: 0, r: 17, hp: 32, maxHp: 58, facing: Math.PI, state: 'chase', timer: 2, biteCd: 0.4, hurtFlash: 0.2, hop: 1.8 },
+      { id: 832, kind: 'wolf', x: 1650, y: 1092, vx: 0, vy: 0, r: 17, hp: 58, maxHp: 58, facing: Math.PI + 0.35, state: 'chase', timer: 2, biteCd: 0, hurtFlash: 0, hop: 0.4 }
+    );
+    state.spawnParticles(1485, 1024, '#ff5252', 12);
+    state.addPopup(1418, 976, '-18 HP!', '#ff5252');
+    state.addPopup(1545, 966, '-28 DMG', '#ffd180');
+    state.camera.x = 1445; state.camera.y = 1030;
   }
+  state.shotFrozen = true;
 
-  updateWorld(world, 0, true);
 
-  // Center camera smoothly on camp + action so all structures, character, resources, and threats frame together
-  const focusX = shotName === 'craft' ? CAMP_ORIGIN.x + 55 : CAMP_ORIGIN.x + 20;
-  const focusY = CAMP_ORIGIN.y - 8;
-  state.camera.x = Math.max(0, Math.min(world.width - 1280, focusX - 640));
-  state.camera.y = Math.max(0, Math.min(world.height - 720, focusY - 360));
 }

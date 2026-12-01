@@ -1,294 +1,124 @@
-// player.js — Ranger movement, evade dash, survival stats (health, hunger, warmth), and hotbar inventory
+// EMBERWILD — Player movement, vitals (health/hunger/warmth), inventory & actions.
 
-import { CAMP_ORIGIN, isBlockedTerrain } from './world.js';
+import { WORLD_W, WORLD_H, isPointInLake, isPointOnCliff, getDayPhase } from './world.js';
 
-export const HOTBAR_SLOTS = [
-  { key: 'wood', label: 'Wood', short: 'Wood' },
-  { key: 'flint', label: 'Flint', short: 'Flint' },
-  { key: 'berries', label: 'Berries', short: 'Berry' },
-  { key: 'meat', label: 'Venison', short: 'Meat' },
-  { key: 'torch', label: 'Torch', short: 'Torch' },
-  { key: 'axe', label: 'Flint Axe', short: 'Axe' },
-];
+export const SLOT_KEYS = ['wood', 'stone', 'berry', 'meat', 'torch', 'axe'];
 
-export function createPlayer() {
+export function createPlayer(x = 1420, y = 1020) {
   return {
-    x: CAMP_ORIGIN.x - 10,
-    y: CAMP_ORIGIN.y + 18,
-    vx: 0,
-    vy: 0,
-    radius: 16,
-    speed: 195,
-    facing: 0.2,
-    walkCycle: 0,
-    health: 100,
-    maxHealth: 100,
-    hunger: 88,
-    maxHunger: 100,
-    warmth: 92,
-    maxWarmth: 100,
-    alive: true,
-    selectedSlot: 5, // Start with Axe slot highlighted if crafted, or slot 0
-    inventory: {
-      wood: 5,
-      flint: 3,
-      berries: 4,
-      rawMeat: 1,
-      cookedMeat: 1,
-      torch: 1,
-      axe: 1, // 1 = starter hatchet/flint axe ready, can upgrade/craft more
-    },
-    torchBurn: 100,
-    swingTimer: 0,
-    swingDuration: 0.28,
-    swingCooldown: 0,
-    swingAngle: 0,
-    dashTimer: 0,
-    dashCooldown: 0,
-    dashDirX: 0,
-    dashDirY: 0,
-    hurtFlash: 0,
-    nearCampfire: false,
-    inShelter: false,
-    treesChopped: 0,
-    wolvesDefeated: 0,
-    itemsCrafted: 0,
-    statusNote: '',
-    statusTimer: 0,
+    x, y, vx: 0, vy: 0, r: 16,
+    facing: 0, walkPhase: 0,
+    health: 100, maxHealth: 100,
+    hunger: 88, maxHunger: 100,
+    warmth: 96, maxWarmth: 100,
+    stamina: 100, nearFire: false,
+    swingTimer: 0, swingDur: 0.24, swingAngle: 0,
+    hurtFlash: 0, invuln: 0, alive: true,
+    selectedSlot: 5, // 0..5 -> wood, stone, berry, meat, torch, axe
+    inv: { wood: 4, stone: 2, berry: 3, meat: 0, cooked: 1, torch: 1, axe: 1 },
+    stats: { gathered: 0, built: 0, wolvesSlain: 0 },
   };
 }
 
-export function isHoldingLitTorch(player) {
-  return player.selectedSlot === 4 && player.inventory.torch > 0 && player.torchBurn > 0;
+export function addItem(player, key, amount) {
+  player.inv[key] = (player.inv[key] || 0) + amount;
+  if (amount > 0) player.stats.gathered += amount;
 }
 
-export function isHoldingAxe(player) {
-  return player.selectedSlot === 5 && player.inventory.axe > 0;
-}
-
-export function setPlayerNotice(player, text, duration = 2.6) {
-  player.statusNote = text;
-  player.statusTimer = duration;
-}
-
-export function damagePlayer(player, amount, sourceLabel, addFloatingText, audio) {
-  if (!player.alive) return;
-  player.health = Math.max(0, player.health - amount);
-  player.hurtFlash = 1;
-  if (addFloatingText) {
-    addFloatingText(player.x, player.y - 26, `-${Math.round(amount)} HP`, '#ff6b63');
-  }
-  if (audio) audio.playHurt();
-  if (sourceLabel) {
-    setPlayerNotice(player, sourceLabel, 2.2);
-  }
-  if (player.health <= 0) {
-    player.alive = false;
-  }
-}
-
-export function consumeFood(player, structures, addFloatingText, audio) {
-  if (!player.alive) return false;
-  const slotKey = HOTBAR_SLOTS[player.selectedSlot]?.key;
-
-  // If standing near a lit campfire with raw meat, roast it first!
-  if (player.nearCampfire && player.inventory.rawMeat > 0 && (slotKey === 'meat' || player.inventory.cookedMeat === 0)) {
-    player.inventory.rawMeat -= 1;
-    player.inventory.cookedMeat += 1;
-    addFloatingText(player.x, player.y - 30, 'ROASTED VENISON!', '#ffb84d');
-    setPlayerNotice(player, 'Roasted raw meat over the campfire');
-    if (audio) audio.playCraft();
-    return true;
-  }
-
-  if (slotKey === 'meat' && player.inventory.cookedMeat > 0) {
-    player.inventory.cookedMeat -= 1;
+export function consumeFood(player, state) {
+  if (player.inv.cooked > 0) {
+    player.inv.cooked -= 1;
     player.hunger = Math.min(player.maxHunger, player.hunger + 44);
     player.health = Math.min(player.maxHealth, player.health + 14);
-    addFloatingText(player.x, player.y - 28, '+44 HUNGER  +14 HP', '#9bf07b');
-    if (audio) audio.playEat();
+    state.addPopup(player.x, player.y - 26, '+44 Hunger  +14 HP', '#ffd166');
+    state.audio.playPickup();
     return true;
   }
-
-  if ((slotKey === 'berries' || player.inventory.berries > 0) && player.inventory.berries > 0) {
-    player.inventory.berries -= 1;
+  if (player.inv.berry > 0) {
+    player.inv.berry -= 1;
     player.hunger = Math.min(player.maxHunger, player.hunger + 14);
     player.health = Math.min(player.maxHealth, player.health + 3);
-    addFloatingText(player.x, player.y - 28, '+14 HUNGER', '#e680ff');
-    if (audio) audio.playEat();
+    state.addPopup(player.x, player.y - 26, '+14 Hunger (Berry)', '#f48fb1');
+    state.audio.playPickup();
     return true;
   }
-
-  if (player.inventory.cookedMeat > 0) {
-    player.inventory.cookedMeat -= 1;
-    player.hunger = Math.min(player.maxHunger, player.hunger + 44);
-    player.health = Math.min(player.maxHealth, player.health + 14);
-    addFloatingText(player.x, player.y - 28, '+44 HUNGER  +14 HP', '#9bf07b');
-    if (audio) audio.playEat();
-    return true;
-  }
-
-  // Refuel nearby campfire if holding wood
-  if (slotKey === 'wood' && player.inventory.wood > 0) {
-    for (const st of structures) {
-      if (st.type === 'campfire' && Math.hypot(st.x - player.x, st.y - player.y) < 95) {
-        player.inventory.wood -= 1;
-        st.fuel = Math.min(100, st.fuel + 35);
-        addFloatingText(st.x, st.y - 28, '+FUEL', '#ffaa44');
-        if (audio) audio.playCraft();
-        return true;
-      }
-    }
-  }
-
   return false;
 }
 
-export function triggerSwing(player, targetAngle, audio) {
-  if (!player.alive || player.swingCooldown > 0) return false;
-  player.facing = targetAngle;
-  player.swingAngle = targetAngle;
-  player.swingDuration = isHoldingAxe(player) ? 0.24 : 0.30;
-  player.swingTimer = player.swingDuration;
-  player.swingCooldown = isHoldingAxe(player) ? 0.30 : 0.42;
-  if (audio) audio.playSwing();
-  return true;
+export function hasTorchActive(player) {
+  return player.selectedSlot === 4 && player.inv.torch > 0;
 }
 
-export function triggerDash(player, moveX, moveY) {
-  if (!player.alive || player.dashCooldown > 0 || player.hunger < 6) return false;
-  const len = Math.hypot(moveX, moveY);
-  player.dashDirX = len > 0.1 ? moveX / len : Math.cos(player.facing);
-  player.dashDirY = len > 0.1 ? moveY / len : Math.sin(player.facing);
-  player.dashTimer = 0.16;
-  player.dashCooldown = 1.15;
-  player.hunger = Math.max(0, player.hunger - 2.5);
-  return true;
-}
-
-export function updatePlayer(player, input, world, resources, structures, dt, camera, addFloatingText, audio) {
-  if (!player.alive) return;
-
-  player.swingTimer = Math.max(0, player.swingTimer - dt);
-  player.swingCooldown = Math.max(0, player.swingCooldown - dt);
-  player.dashTimer = Math.max(0, player.dashTimer - dt);
-  player.dashCooldown = Math.max(0, player.dashCooldown - dt);
-  player.hurtFlash = Math.max(0, player.hurtFlash - dt * 2.6);
-  player.statusTimer = Math.max(0, player.statusTimer - dt);
-
-  let moveX = 0;
-  let moveY = 0;
-  if (input.keys.has('KeyW') || input.keys.has('ArrowUp')) moveY -= 1;
-  if (input.keys.has('KeyS') || input.keys.has('ArrowDown')) moveY += 1;
-  if (input.keys.has('KeyA') || input.keys.has('ArrowLeft')) moveX -= 1;
-  if (input.keys.has('KeyD') || input.keys.has('ArrowRight')) moveX += 1;
-
-  if (moveX !== 0 || moveY !== 0) {
-    const len = Math.hypot(moveX, moveY);
-    moveX /= len;
-    moveY /= len;
-  }
-
-  // Face mouse pointer smoothly
-  const worldMouseX = input.mouseX + camera.x;
-  const worldMouseY = input.mouseY + camera.y;
-  player.facing = Math.atan2(worldMouseY - player.y, worldMouseX - player.x);
-
-  const activeSpeed = player.dashTimer > 0 ? 480 : player.speed * (player.hunger < 15 ? 0.8 : 1);
-  const vx = player.dashTimer > 0 ? player.dashDirX * activeSpeed : moveX * activeSpeed;
-  const vy = player.dashTimer > 0 ? player.dashDirY * activeSpeed : moveY * activeSpeed;
-
-  player.vx = vx;
-  player.vy = vy;
-
-  const nextX = player.x + vx * dt;
-  const nextY = player.y + vy * dt;
-
-  if (!collidesWithSolid(nextX, player.y, player.radius, world, resources, structures)) {
-    player.x = nextX;
-  }
-  if (!collidesWithSolid(player.x, nextY, player.radius, world, resources, structures)) {
-    player.y = nextY;
-  }
-
-  if (Math.hypot(vx, vy) > 10) {
-    player.walkCycle += dt * (player.dashTimer > 0 ? 18 : 10);
-  }
-
-  // Check warmth sources
-  let nearFire = false;
-  let inShelter = false;
-  for (const st of structures) {
-    const d = Math.hypot(st.x - player.x, st.y - player.y);
-    if (st.type === 'campfire' && st.fuel > 0 && d < 185) {
-      nearFire = true;
-    }
-    if (st.type === 'shelter' && d < 95) {
-      inShelter = true;
-    }
-  }
-  player.nearCampfire = nearFire;
-  player.inShelter = inShelter;
-
-  // Torch burn drain at night or when actively held
-  if (isHoldingLitTorch(player)) {
-    player.torchBurn -= dt * 1.1;
-    if (player.torchBurn <= 0) {
-      player.inventory.torch = Math.max(0, player.inventory.torch - 1);
-      player.torchBurn = player.inventory.torch > 0 ? 100 : 0;
-      setPlayerNotice(player, 'Pitch torch burned out!');
-    }
-  }
-
-  // Hunger drain
-  const hungerRate = Math.hypot(vx, vy) > 20 ? 0.72 : 0.42;
-  player.hunger = Math.max(0, player.hunger - hungerRate * dt);
-
-  // Warmth calculation
-  const torchWarmth = isHoldingLitTorch(player) ? 14 : 0;
-  const fireWarmth = nearFire ? 26 : 0;
-  const shelterWarmth = inShelter ? 16 : 0;
-  const effectiveTemp = world.ambientTemp + torchWarmth + fireWarmth + shelterWarmth;
-
-  if (effectiveTemp >= 14) {
-    player.warmth = Math.min(player.maxWarmth, player.warmth + (effectiveTemp - 10) * 0.42 * dt);
-  } else {
-    player.warmth = Math.max(0, player.warmth - (14 - effectiveTemp) * 0.34 * dt);
-  }
-
-  // Starvation / Freezing / Shelter Healing
-  if (player.hunger <= 0) {
-    player.health = Math.max(0, player.health - 2.4 * dt);
-  }
-  if (player.warmth <= 0) {
-    player.health = Math.max(0, player.health - 2.2 * dt);
-  }
-  if (player.hunger > 60 && player.warmth > 45 && (nearFire || inShelter)) {
-    player.health = Math.min(player.maxHealth, player.health + (inShelter ? 2.4 : 1.0) * dt);
-  }
-
-  if (player.health <= 0 && player.alive) {
+export function damagePlayer(player, amount, state, reason = 'Wolf Bite') {
+  if (!player.alive || player.invuln > 0) return;
+  player.health = Math.max(0, player.health - amount);
+  player.hurtFlash = 0.45;
+  player.invuln = 0.55;
+  state.shake = Math.max(state.shake, 9);
+  state.addPopup(player.x, player.y - 30, `-${Math.round(amount)} HP`, '#ff5252');
+  state.audio.playHurt();
+  if (player.health <= 0) {
     player.alive = false;
-    if (addFloatingText) addFloatingText(player.x, player.y - 26, 'FALLEN IN THE WILD', '#ff5b5b');
-    if (audio) audio.playHurt();
+    state.gameOverReason = reason;
   }
 }
 
-export function collidesWithSolid(x, y, radius, world, resources, structures) {
-  if (isBlockedTerrain(world, x, y, radius)) return true;
+export function updatePlayer(player, input, state, dt) {
+  if (!player.alive) return;
+  let mx = (input.keys.d || input.keys.arrowright ? 1 : 0) - (input.keys.a || input.keys.arrowleft ? 1 : 0);
+  let my = (input.keys.s || input.keys.arrowdown ? 1 : 0) - (input.keys.w || input.keys.arrowup ? 1 : 0);
+  const len = Math.hypot(mx, my);
+  if (len > 0) { mx /= len; my /= len; }
+  const sprinting = input.keys.shift && len > 0 && player.stamina > 8;
+  const speed = (sprinting ? 235 : 168) * (player.hunger < 15 ? 0.82 : 1);
+  if (sprinting) player.stamina = Math.max(0, player.stamina - 28 * dt);
+  else player.stamina = Math.min(100, player.stamina + 18 * dt);
 
-  for (const node of resources) {
-    if (node.depleted) continue;
-    const solidR = node.type === 'berry' ? 0 : node.solidRadius;
-    if (solidR <= 0) continue;
-    const dist = Math.hypot(x - node.x, y - node.y);
-    if (dist < radius + solidR) return true;
+  const nx = Math.max(40, Math.min(WORLD_W - 40, player.x + mx * speed * dt));
+  const ny = Math.max(40, Math.min(WORLD_H - 40, player.y + my * speed * dt));
+  if (!isBlocked(state, nx, player.y, player.r)) player.x = nx;
+  if (!isBlocked(state, player.x, ny, player.r)) player.y = ny;
+  if (len > 0) player.walkPhase += dt * (sprinting ? 12 : 8);
+
+  player.facing = Math.atan2(input.worldY - player.y, input.worldX - player.x);
+  if (player.swingTimer > 0) player.swingTimer = Math.max(0, player.swingTimer - dt);
+  if (player.hurtFlash > 0) player.hurtFlash = Math.max(0, player.hurtFlash - dt);
+  if (player.invuln > 0) player.invuln = Math.max(0, player.invuln - dt);
+
+  const phase = getDayPhase(state.world.timeOfDay);
+  player.nearFire = false;
+  for (const s of state.structures) {
+    if (s.kind === 'campfire' && s.fuel > 0 && Math.hypot(player.x - s.x, player.y - s.y) < 185) {
+      player.nearFire = true;
+      break;
+    }
+  }
+  const hasTorch = hasTorchActive(player);
+  const hungerDrain = (sprinting ? 1.55 : 0.72) + (phase.isNight ? 0.18 : 0);
+  player.hunger = Math.max(0, player.hunger - hungerDrain * dt);
+  if (player.hunger <= 0) {
+    player.health = Math.max(0, player.health - 3.6 * dt);
+    if (player.health <= 0) { player.alive = false; state.gameOverReason = 'Starvation'; }
+  }
+  const warmthRate = player.nearFire ? 18 : hasTorch ? 4 : (phase.isNight ? -4.8 : 6.5) - state.world.rainIntensity * 2.2;
+  player.warmth = Math.max(0, Math.min(player.maxWarmth, player.warmth + warmthRate * dt));
+  if (player.warmth <= 0) {
+    player.health = Math.max(0, player.health - 3.2 * dt);
+    if (player.health <= 0) { player.alive = false; state.gameOverReason = 'Freezing Night'; }
+  } else if (player.hunger > 60 && player.warmth > 50 && player.health < player.maxHealth) {
+    player.health = Math.min(player.maxHealth, player.health + 1.2 * dt);
   }
 
-  for (const st of structures) {
-    if (st.type === 'campfire' && Math.hypot(x - st.x, y - st.y) < radius + 16) return true;
-    if (st.type === 'palisade' && Math.hypot(x - st.x, y - st.y) < radius + 18) return true;
-  }
+}
 
+function isBlocked(state, x, y, r) {
+  if (isPointInLake(state.world, x, y, r - 6)) return true;
+  if (isPointOnCliff(state.world, x, y, r - 8)) return true;
+  for (const s of state.structures) {
+    if (s.kind === 'fence' || s.kind === 'shelter') {
+      if (Math.hypot(x - s.x, y - s.y) < r + s.r * 0.72) return true;
+    }
+  }
   return false;
 }
+

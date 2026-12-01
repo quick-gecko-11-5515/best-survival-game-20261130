@@ -1,309 +1,133 @@
-// main.js — EMBERWILD main game loop, state initialization, UI hit-testing, and camera orchestration
+// EMBERWILD — Main game loop, state wiring, HUD actions & deterministic shot bootstrap.
 
-import { CAMP_ORIGIN, createWorld, updateWorld } from './world.js';
-import {
-  consumeFood,
-  createPlayer,
-  setPlayerNotice,
-  triggerDash,
-  triggerSwing,
-  updatePlayer,
-} from './player.js';
-import {
-  addFloatingText,
-  attemptHarvestSwing,
-  createResourceField,
-  updateGatherSystem,
-} from './gather.js';
-import {
-  confirmStructurePlacement,
-  createStructure,
-  triggerCraftRecipe,
-  updateStructures,
-} from './craft.js';
-import {
-  attemptCombatSwing,
-  createInitialCreatures,
-  updateCreatures,
-} from './creatures.js';
+import { createWorld, updateWorld, WORLD_W, WORLD_H } from './world.js';
+import { createPlayer, updatePlayer, consumeFood } from './player.js';
+import { spawnResources, hitResource, updateResources } from './gather.js';
+import { RECIPES, craftRecipe, updateStructures, refuelNearestCampfire } from './craft.js';
+import { spawnCreatures, hitCreature, updateCreatures } from './creatures.js';
+import { renderGame } from './render.js';
 import { createAudio } from './audio.js';
 import { createInput } from './input.js';
-import { createRenderer, renderFrame } from './render.js';
-import { applyShotPreset, getShotParams } from './shots.js';
+import { parseShotParams, applyShotPreset } from './shots.js';
 
-const VIEW_WIDTH = 1280;
-const VIEW_HEIGHT = 720;
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+const { shot, seed } = parseShotParams();
+const audio = createAudio();
 
-function pointInRect(px, py, rect) {
-  return rect && px >= rect.x && px <= rect.x + rect.w && py >= rect.y && py <= rect.y + rect.h;
-}
-
-export function createGameState(seed = 1, audio) {
-  const world = createWorld(seed);
-  const player = createPlayer();
-  const resources = createResourceField(world);
-  const structures = [
-    createStructure('campfire', CAMP_ORIGIN.x - 48, CAMP_ORIGIN.y + 6, 0),
-  ];
-  const creatures = createInitialCreatures(world);
-
-  const camera = {
-    x: Math.max(0, Math.min(world.width - VIEW_WIDTH, player.x - VIEW_WIDTH * 0.5)),
-    y: Math.max(0, Math.min(world.height - VIEW_HEIGHT, player.y - VIEW_HEIGHT * 0.5)),
+function buildState(seedVal) {
+  const world = createWorld(seedVal);
+  const player = createPlayer(1420, 1020);
+  const state = {
+    world, player, audio,
+    nodes: spawnResources(world),
+    creatures: spawnCreatures(world),
+    structures: [
+      { id: 1, kind: 'campfire', x: 1350, y: 1035, r: 20, angle: 0, hp: 90, fuel: 85 },
+    ],
+    drops: [], particles: [], embers: [], popups: [],
+    camera: { x: player.x, y: player.y },
+    shake: 0, craftOpen: false, showTitle: true,
+    shotFrozen: false, gameOverReason: '',
+    addPopup(x, y, text, color = '#fff') {
+      state.popups.push({ x, y, text, color, life: 1.25, maxLife: 1.25 });
+    },
+    spawnParticles(x, y, color, n = 8) {
+      for (let i = 0; i < n; i++) {
+        const a = (i / n) * Math.PI * 2 + (i % 2) * 0.4;
+        const sp = 45 + (i % 4) * 28;
+        state.particles.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, color, life: 0.45, maxLife: 0.45 });
+      }
+    },
   };
-
-  setPlayerNotice(player, 'Gather timber & flint before nightfall — wolves hunt in the dark', 4.5);
-
-  return {
-    seed,
-    world,
-    player,
-    resources,
-    structures,
-    creatures,
-    drops: [],
-    particles: [],
-    floatingTexts: [],
-    camera,
-    audio,
-    input: null,
-    craftMenuOpen: false,
-    placingType: null,
-    shotMode: null,
-    frozen: false,
-    fireCrackleTimer: 0,
-  };
+  return state;
 }
 
-function updateCamera(state, dt) {
-  const { player, input, camera, world } = state;
-  // Subtle lookahead toward cursor so player spots wolves before they arrive
-  const lookX = ((input.mouseX / VIEW_WIDTH) - 0.5) * 140;
-  const lookY = ((input.mouseY / VIEW_HEIGHT) - 0.5) * 90;
-  const targetX = Math.max(0, Math.min(world.width - VIEW_WIDTH, player.x + lookX - VIEW_WIDTH * 0.5));
-  const targetY = Math.max(0, Math.min(world.height - VIEW_HEIGHT, player.y + lookY - VIEW_HEIGHT * 0.5));
-  const blend = Math.min(1, dt * 6.5);
-  camera.x += (targetX - camera.x) * blend;
-  camera.y += (targetY - camera.y) * blend;
+let state = buildState(seed);
+if (shot) applyShotPreset(state, shot);
+
+function doPrimaryAction() {
+  const p = state.player;
+  if (!p.alive || p.swingTimer > 0) return;
+  p.swingTimer = p.swingDur;
+  p.swingAngle = p.facing;
+  if (!hitCreature(state)) hitResource(state);
 }
 
-function handlePrimaryAction(state, renderer, sx, sy) {
-  state.audio.unlock();
-
-  if (!state.player.alive) {
-    if (pointInRect(sx, sy, renderer.uiRects.restartButton)) {
-      resetLiveGame(state);
-    }
-    return;
-  }
-
-  // 1. Check Craft toggle button
-  if (pointInRect(sx, sy, renderer.uiRects.craftButton)) {
-    state.craftMenuOpen = !state.craftMenuOpen;
-    if (state.craftMenuOpen) state.placingType = null;
-    return;
-  }
-
-  // 2. Check Hotbar slot clicks
-  for (const slotRect of renderer.uiRects.hotbarSlots) {
-    if (pointInRect(sx, sy, slotRect)) {
-      state.player.selectedSlot = slotRect.index;
+function handleClick(mx, my) {
+  if (state.showTitle) { state.showTitle = false; return; }
+  if (!state.player.alive) { state = buildState(seed); state.showTitle = false; return; }
+  if (state.craftOpen) {
+    const px = canvas.width - 332, py = 122;
+    if (mx >= px && mx <= px + 312 && my >= py && my <= py + 432) {
+      const idx = Math.floor((my - (py + 56)) / 60);
+      if (idx >= 0 && idx < RECIPES.length) craftRecipe(state, RECIPES[idx].id);
       return;
     }
   }
-
-  // 3. Check Craft recipe clicks
-  if (state.craftMenuOpen) {
-    for (const row of renderer.uiRects.recipeRows) {
-      if (pointInRect(sx, sy, row)) {
-        triggerCraftRecipe(row.id, state);
-        return;
-      }
-    }
-  }
-
-  // 4. Confirm structure placement if active
-  const worldX = sx + state.camera.x;
-  const worldY = sy + state.camera.y;
-  if (state.placingType) {
-    confirmStructurePlacement(state, worldX, worldY);
+  const slotX0 = canvas.width / 2 - 216;
+  if (my >= canvas.height - 86 && my <= canvas.height - 16 && mx >= slotX0 && mx <= slotX0 + 432) {
+    state.player.selectedSlot = Math.floor((mx - slotX0) / 72);
     return;
   }
+  doPrimaryAction();
+}
 
-  // 5. Swing axe/hand to strike wolves/wildlife or harvest trees/flint/berries
-  const aimAngle = Math.atan2(worldY - state.player.y, worldX - state.player.x);
-  if (triggerSwing(state.player, aimAngle, state.audio)) {
-    const hitCreature = attemptCombatSwing(
-      state.player,
-      state.creatures,
-      state.drops,
-      state.particles,
-      state.floatingTexts,
-      state.audio
-    );
-    if (!hitCreature) {
-      attemptHarvestSwing(
-        state.player,
-        state.resources,
-        state.drops,
-        state.particles,
-        state.floatingTexts,
-        state.audio
-      );
-    }
+const input = createInput(canvas, {
+  onSlot(i) { state.player.selectedSlot = i; },
+  onToggleCraft() { if (!state.showTitle) state.craftOpen = !state.craftOpen; },
+  onInteract() {
+    if (state.showTitle || !state.player.alive) return;
+    if (!refuelNearestCampfire(state)) consumeFood(state.player, state);
+  },
+  onPrimary() { if (!state.showTitle) doPrimaryAction(); },
+  onClick: handleClick,
+  onRestart() { if (!state.player.alive) { state = buildState(seed); state.showTitle = false; } },
+});
+
+function updateEffects(dt) {
+  if (state.shake > 0) state.shake = Math.max(0, state.shake - dt * 22);
+  for (let i = state.particles.length - 1; i >= 0; i--) {
+    const pt = state.particles[i];
+    pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.life -= dt;
+    if (pt.life <= 0) state.particles.splice(i, 1);
+  }
+  for (let i = state.embers.length - 1; i >= 0; i--) {
+    const em = state.embers[i];
+    em.x += em.vx * dt; em.y += em.vy * dt; em.life -= dt;
+    if (em.life <= 0) state.embers.splice(i, 1);
+  }
+  for (let i = state.popups.length - 1; i >= 0; i--) {
+    const pp = state.popups[i];
+    pp.y -= 26 * dt; pp.life -= dt;
+    if (pp.life <= 0) state.popups.splice(i, 1);
   }
 }
 
-function resetLiveGame(state) {
-  const fresh = createGameState(state.seed, state.audio);
-  Object.assign(state, fresh, { input: state.input });
+let lastT = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - lastT) / 1000);
+  lastT = now;
+  input.worldX = input.mouseX - canvas.width / 2 + state.camera.x;
+  input.worldY = input.mouseY - canvas.height / 2 + state.camera.y;
+
+  if (!state.showTitle && !state.shotFrozen) {
+    updateWorld(state.world, dt);
+    updatePlayer(state.player, input, state, dt);
+    updateResources(state, dt);
+    updateStructures(state, dt);
+    updateCreatures(state, dt);
+    updateEffects(dt);
+    const tx = Math.max(640, Math.min(WORLD_W - 640, state.player.x + Math.cos(state.player.facing) * 38));
+    const ty = Math.max(360, Math.min(WORLD_H - 360, state.player.y + Math.sin(state.player.facing) * 28));
+    state.camera.x += (tx - state.camera.x) * Math.min(1, dt * 6);
+    state.camera.y += (ty - state.camera.y) * Math.min(1, dt * 6);
+  }
+  renderGame(ctx, state);
+  requestAnimationFrame(loop);
 }
 
-export function bootGame() {
-  const canvas = document.getElementById('game-canvas');
-  if (!canvas) return;
-  canvas.width = VIEW_WIDTH;
-  canvas.height = VIEW_HEIGHT;
-  const ctx = canvas.getContext('2d');
-  const renderer = createRenderer(VIEW_WIDTH, VIEW_HEIGHT);
-  const audio = createAudio();
-  const { shot, seed } = getShotParams();
+renderGame(ctx, state);
+window.__EMBERWILD_READY__ = true;
+requestAnimationFrame(loop);
 
-  const state = createGameState(seed, audio);
-
-  const input = createInput(canvas, {
-    onSelectSlot(index) {
-      state.audio.unlock();
-      state.player.selectedSlot = index;
-      state.placingType = null;
-    },
-    onToggleCraft() {
-      state.audio.unlock();
-      state.craftMenuOpen = !state.craftMenuOpen;
-      if (state.craftMenuOpen) state.placingType = null;
-    },
-    onInteract() {
-      state.audio.unlock();
-      consumeFood(
-        state.player,
-        state.structures,
-        (x, y, text, color) => addFloatingText(state.floatingTexts, x, y, text, color),
-        state.audio
-      );
-    },
-    onQuickBuild() {
-      state.audio.unlock();
-      if (state.placingType === 'campfire') state.placingType = 'palisade';
-      else if (state.placingType === 'palisade') state.placingType = 'shelter';
-      else state.placingType = 'campfire';
-      state.craftMenuOpen = false;
-      setPlayerNotice(state.player, `Quick-build: ${state.placingType.toUpperCase()} — Left-click to place`);
-    },
-    onDash() {
-      state.audio.unlock();
-      let mx = 0;
-      let my = 0;
-      if (input.keys.has('KeyW') || input.keys.has('ArrowUp')) my -= 1;
-      if (input.keys.has('KeyS') || input.keys.has('ArrowDown')) my += 1;
-      if (input.keys.has('KeyA') || input.keys.has('ArrowLeft')) mx -= 1;
-      if (input.keys.has('KeyD') || input.keys.has('ArrowRight')) mx += 1;
-      triggerDash(state.player, mx, my);
-    },
-    onToggleMute() {
-      const muted = state.audio.toggleMute();
-      setPlayerNotice(state.player, muted ? 'Audio muted' : 'Audio enabled', 1.8);
-    },
-    onRestart() {
-      if (!state.player.alive) resetLiveGame(state);
-    },
-    onCancel() {
-      state.placingType = null;
-      state.craftMenuOpen = false;
-    },
-    onPrimaryClick(sx, sy) {
-      handlePrimaryAction(state, renderer, sx, sy);
-    },
-    onSecondaryClick() {
-      state.audio.unlock();
-      if (state.placingType) {
-        state.placingType = null;
-        setPlayerNotice(state.player, 'Placement cancelled', 1.4);
-      } else {
-        consumeFood(
-          state.player,
-          state.structures,
-          (x, y, text, color) => addFloatingText(state.floatingTexts, x, y, text, color),
-          state.audio
-        );
-      }
-    },
-  });
-
-  state.input = input;
-
-  if (shot) {
-    applyShotPreset(state, shot);
-    renderFrame(ctx, renderer, state);
-    window.__EMBERWILD_READY__ = true;
-    window.__EMBERWILD_STATE__ = state;
-    return;
-  }
-
-  let lastTime = performance.now();
-
-  function tick(now) {
-    const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
-    lastTime = now;
-
-    updateWorld(state.world, dt, false);
-    updatePlayer(
-      state.player,
-      state.input,
-      state.world,
-      state.resources,
-      state.structures,
-      dt,
-      state.camera,
-      (x, y, text, color) => addFloatingText(state.floatingTexts, x, y, text, color),
-      state.audio
-    );
-    updateGatherSystem(
-      state.resources,
-      state.drops,
-      state.particles,
-      state.floatingTexts,
-      state.player,
-      dt,
-      state.audio
-    );
-    updateStructures(state.structures, state.particles, dt);
-    updateCreatures(
-      state.creatures,
-      state.player,
-      state.world,
-      state.structures,
-      state.particles,
-      state.floatingTexts,
-      dt,
-      state.audio
-    );
-    updateCamera(state, dt);
-
-    if (state.player.nearCampfire) {
-      state.fireCrackleTimer -= dt;
-      if (state.fireCrackleTimer <= 0) {
-        state.audio.playFireCrackle();
-        state.fireCrackleTimer = 1.6 + state.world.rng() * 1.8;
-      }
-    }
-
-    renderFrame(ctx, renderer, state);
-    requestAnimationFrame(tick);
-  }
-
-  window.__EMBERWILD_READY__ = true;
-  window.__EMBERWILD_STATE__ = state;
-  requestAnimationFrame(tick);
-}
-
-bootGame();
